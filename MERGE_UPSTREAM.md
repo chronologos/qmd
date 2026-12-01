@@ -15,6 +15,7 @@ Fork-specific code lives in **fork-only files** that upstream doesn't have. Conf
 | `src/test-config.ts` | Test environment helpers (local vs remote LLM) |
 | `test/llm-remote.test.ts` | Fork-specific tests (pure functions + integration) |
 | `test/llm-remote-store.test.ts` | RemoteLLM against the real store/SDK (mocked HTTP) |
+| `test/llm-remote-cancel.test.ts` | RemoteLLM caller cancellation |
 | `src/anki.ts` | AnkiConnect JSON-RPC client |
 | `src/anki-provider.ts` | Anki collection management, indexing, CLI handlers |
 | `test/anki-provider.test.ts` | Anki overlay tests |

@@ -80,11 +80,15 @@ interface RetryOptions {
 /**
  * HTTP fetch with exponential backoff retry.
  * Retries on network errors and 5xx responses.
+ *
+ * Aborting `signal` closes the connection (also while the body is being read) and
+ * rejects with its reason. It is never retried, unlike a request timeout.
  */
 async function fetchWithRetry(
   url: string,
   body: unknown,
-  options: RetryOptions
+  options: RetryOptions,
+  signal?: AbortSignal
 ): Promise<Response> {
   const { maxRetries, requestTimeoutMs, apiKey } = options;
 
@@ -98,15 +102,15 @@ async function fetchWithRetry(
   let lastError: Error | null = null;
 
   for (let attempt = 0; attempt <= maxRetries; attempt++) {
+    signal?.throwIfAborted();
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), requestTimeoutMs);
     try {
-      const controller = new AbortController();
-      const timeout = setTimeout(() => controller.abort(), requestTimeoutMs);
-
       const response = await fetch(url, {
         method: "POST",
         headers,
         body: JSON.stringify(body),
-        signal: controller.signal,
+        signal: signal ? AbortSignal.any([signal, controller.signal]) : controller.signal,
       });
 
       clearTimeout(timeout);
@@ -123,7 +127,7 @@ async function fetchWithRetry(
       if (response.status >= 500) {
         lastError = new Error(`HTTP ${response.status} from ${url}`);
         if (attempt < maxRetries) {
-          await backoff(attempt);
+          await backoff(attempt, signal);
           continue;
         }
         throw lastError;
@@ -131,25 +135,41 @@ async function fetchWithRetry(
 
       return response;
     } catch (error: any) {
+      // The caller gave up: don't retry
+      signal?.throwIfAborted();
       // Don't retry 4xx
       if (error.message?.includes("HTTP 4")) {
         throw error;
       }
       lastError = error;
       if (attempt < maxRetries) {
-        await backoff(attempt);
+        await backoff(attempt, signal);
       }
+    } finally {
+      // A pending timer would keep the process alive after an abort
+      clearTimeout(timeout);
     }
   }
 
   throw lastError || new Error(`Failed after ${maxRetries + 1} attempts`);
 }
 
-/** Exponential backoff: 500ms, 1s, 2s, ... with jitter */
-function backoff(attempt: number): Promise<void> {
+/** Exponential backoff: 500ms, 1s, 2s, ... with jitter. Rejects when aborted. */
+function backoff(attempt: number, signal?: AbortSignal): Promise<void> {
   const baseMs = 500 * Math.pow(2, attempt);
   const jitter = Math.random() * baseMs * 0.3;
-  return new Promise((resolve) => setTimeout(resolve, baseMs + jitter));
+  return new Promise((resolve, reject) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(signal!.reason);
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve();
+    }, baseMs + jitter);
+    if (signal?.aborted) onAbort();
+    else signal?.addEventListener("abort", onAbort, { once: true });
+  });
 }
 
 // =============================================================================
@@ -296,7 +316,8 @@ export class RemoteLLM implements LLM, StoreLlmSurface {
           model,
           input: text,
         },
-        this.retryOpts
+        this.retryOpts,
+        options.signal
       );
 
       const data = (await response.json()) as {
@@ -314,6 +335,7 @@ export class RemoteLLM implements LLM, StoreLlmSurface {
         model: data.model || model,
       };
     } catch (error: any) {
+      options.signal?.throwIfAborted(); // cancelled, not failed
       console.error(`Remote embed error (${this.config.embedUrl}/v1/embeddings):`, error?.message || error);
       return null;
     }
@@ -335,7 +357,8 @@ export class RemoteLLM implements LLM, StoreLlmSurface {
           model,
           input: texts,
         },
-        this.retryOpts
+        this.retryOpts,
+        options?.signal
       );
 
       const data = (await response.json()) as {
@@ -363,6 +386,7 @@ export class RemoteLLM implements LLM, StoreLlmSurface {
 
       return results;
     } catch (error: any) {
+      options?.signal?.throwIfAborted(); // cancelled, not failed
       console.error(`Remote embedBatch error (${this.config.embedUrl}/v1/embeddings):`, error?.message || error);
       return texts.map(() => null);
     }
@@ -499,7 +523,8 @@ export class RemoteLLM implements LLM, StoreLlmSurface {
           query,
           documents: documents.map((d) => d.text),
         },
-        this.retryOpts
+        this.retryOpts,
+        options.signal
       );
 
       const data = (await response.json()) as {
@@ -534,6 +559,7 @@ export class RemoteLLM implements LLM, StoreLlmSurface {
         model: data.model || model,
       };
     } catch (error) {
+      options.signal?.throwIfAborted(); // cancelled, not failed
       console.error("Remote rerank error:", error);
       // Return documents in original order with zero scores as fallback
       return {
