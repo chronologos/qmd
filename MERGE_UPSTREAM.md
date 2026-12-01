@@ -4,7 +4,7 @@ This repo is a fork of https://github.com/tobi/qmd with remote LLM support. This
 
 ## Overlay Architecture
 
-Fork-specific code lives in **fork-only files** that upstream doesn't have. This means upstream merges should produce **zero conflicts** (or at most a trivial one in `src/cli/qmd.ts`).
+Fork-specific code lives in **fork-only files** that upstream doesn't have. Conflicts should be limited to the hooks in the minimally modified files below. A large upstream release can still conflict in all four `src/` files (v2.9.0 did: nine hunks).
 
 **Fork-only files (never conflict):**
 
@@ -14,6 +14,7 @@ Fork-specific code lives in **fork-only files** that upstream doesn't have. This
 | `src/llm-provider.ts` | Backend selection — reads config, injects via `setDefaultLlamaCpp()` |
 | `src/test-config.ts` | Test environment helpers (local vs remote LLM) |
 | `test/llm-remote.test.ts` | Fork-specific tests (pure functions + integration) |
+| `test/llm-remote-store.test.ts` | RemoteLLM against the real store/SDK (mocked HTTP) |
 | `src/anki.ts` | AnkiConnect JSON-RPC client |
 | `src/anki-provider.ts` | Anki collection management, indexing, CLI handlers |
 | `test/anki-provider.test.ts` | Anki overlay tests |
@@ -26,14 +27,22 @@ Fork-specific code lives in **fork-only files** that upstream doesn't have. This
 |------|---------|
 | `src/cli/qmd.ts` | 2 imports, 7 parseArgs options, `initLLMProvider()` call, Anki command routing + hooks |
 | `.gitignore` | 1 line: `!MERGE_UPSTREAM.md` |
-| `src/index.ts` | `getActiveBackend()` guard around the per-store LlamaCpp (`ownedLlm`), `searchVector` resolves `internal.llm ?? getDefaultLlamaCpp()` |
-| `src/mcp/server.ts` | `initLLMProvider` import + call |
-| `src/collections.ts` | `source?` field + Anki collection normalization in `loadConfig` |
+| `src/index.ts` | `getActiveBackend()` binds the store to the shared RemoteLLM; `ownsLlm` keeps teardown from disposing it |
+| `src/mcp/server.ts` | `initLLMProvider` import + call in `createMcpStore` |
+| `src/collections.ts` | `source?` field + Anki collection normalization in `CollectionConfigScope.readConfigFile` |
 
 **Watch for silent semantic conflicts.** jj only flags textual overlaps. When both
 sides add overloads or fields to the same interface (e.g. `Database.transaction` in
 `src/db.ts`), the merge applies cleanly but the build breaks. Always run
 `npx tsc -p tsconfig.build.json --noEmit` after merging.
+
+`tsc` cannot see everything: RemoteLLM is injected with `as any`, so a member upstream
+starts reading from `LlamaCpp` is `undefined` at runtime (v2.9.0: `embedModelName`).
+`StoreLlmSurface` in `src/llm-remote.ts` lists the members that must exist; extend it
+when upstream adds one, and run a remote vector search on a copy of the index.
+
+**Merge in a separate workspace.** A global `qmd` linked to this checkout runs `src/`
+directly, so conflict markers or a schema migration would reach live MCP servers.
 
 ## Prerequisites
 

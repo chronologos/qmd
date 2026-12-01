@@ -23,7 +23,7 @@ import {
 } from "./store.js";
 import {
   loadConfig,
-  saveConfig,
+  updateConfig,
 } from "./collections.js";
 import {
   testConnection,
@@ -107,20 +107,18 @@ export function addAnkiCollection(
   name: string,
   opts: { decks?: string[]; noteTypes?: string[]; tags?: string[] }
 ): void {
-  const config = loadConfig();
-
-  if (config.collections[name]) {
-    throw new Error(`Collection "${name}" already exists`);
-  }
-
   // Store as a raw object — YAML doesn't enforce TS types
   const entry: Record<string, unknown> = { source: "anki" };
   if (opts.decks?.length) entry.decks = opts.decks;
   if (opts.noteTypes?.length) entry.note_types = opts.noteTypes;
   if (opts.tags?.length) entry.tags = opts.tags;
 
-  config.collections[name] = entry as any;
-  saveConfig(config);
+  updateConfig((config) => {
+    if (config.collections[name]) {
+      throw new Error(`Collection "${name}" already exists`);
+    }
+    config.collections[name] = entry as any;
+  });
 }
 
 // =============================================================================

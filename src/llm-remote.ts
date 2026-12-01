@@ -12,8 +12,10 @@
  * - Pseudo-tokenization for remote (~4 chars per token)
  */
 
+import { resolveEmbedModel } from "./llm.js";
 import type {
   LLM,
+  LlamaCpp,
   EmbedOptions,
   EmbeddingResult,
   GenerateOptions,
@@ -43,6 +45,12 @@ export interface RemoteLLMConfig {
     generate?: string;
     rerank?: string;
   };
+  /**
+   * Local label recorded with each vector (content_vectors.model). It identifies the
+   * index's embedding space and prompt format; it is never sent to the server.
+   * Defaults to the model `qmd embed` labels vectors with.
+   */
+  embedModelName?: string;
   /** Connection timeout in ms (default: 10000) */
   connectTimeoutMs?: number;
   /** Request timeout in ms (default: 120000) */
@@ -240,7 +248,15 @@ export function createFallbackQueryables(
 // RemoteLLM Class
 // =============================================================================
 
-export class RemoteLLM implements LLM {
+/** LlamaCpp members store.ts needs unconditionally, beyond the LLM interface. */
+type StoreLlmSurface = Pick<
+  LlamaCpp,
+  "embedBatch" | "embedModelName"
+>;
+
+export class RemoteLLM implements LLM, StoreLlmSurface {
+  /** See RemoteLLMConfig.embedModelName. */
+  readonly embedModelName: string;
   private config: Required<
     Pick<RemoteLLMConfig, "generationUrl" | "embedUrl">
   > &
@@ -254,6 +270,7 @@ export class RemoteLLM implements LLM {
       generationUrl: config.generationUrl.replace(/\/+$/, ""),
       embedUrl: config.embedUrl.replace(/\/+$/, ""),
     };
+    this.embedModelName = config.embedModelName ?? resolveEmbedModel();
     this.retryOpts = {
       maxRetries: config.maxRetries ?? DEFAULT_MAX_RETRIES,
       connectTimeoutMs: config.connectTimeoutMs ?? DEFAULT_CONNECT_TIMEOUT_MS,
@@ -270,7 +287,7 @@ export class RemoteLLM implements LLM {
     text: string,
     options: EmbedOptions = {}
   ): Promise<EmbeddingResult | null> {
-    const model = options.model || this.config.models?.embed || "default";
+    const model = this.serverEmbedModel(options.model);
 
     try {
       const response = await fetchWithRetry(
@@ -309,7 +326,7 @@ export class RemoteLLM implements LLM {
   async embedBatch(texts: string[], options?: EmbedOptions): Promise<(EmbeddingResult | null)[]> {
     if (texts.length === 0) return [];
 
-    const model = options?.model || this.config.models?.embed || "default";
+    const model = this.serverEmbedModel(options?.model);
 
     try {
       const response = await fetchWithRetry(
@@ -392,6 +409,12 @@ export class RemoteLLM implements LLM {
       console.error("Remote generate error:", error);
       return null;
     }
+  }
+
+  /** Map the local index label to the server's model; pass real overrides through. */
+  private serverEmbedModel(requested?: string): string {
+    const override = requested === this.embedModelName ? undefined : requested;
+    return override || this.config.models?.embed || "default";
   }
 
   async modelExists(model: string): Promise<ModelInfo> {

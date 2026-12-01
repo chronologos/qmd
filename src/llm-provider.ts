@@ -20,7 +20,7 @@
  * ```
  */
 
-import { setDefaultLlamaCpp } from "./llm.js";
+import { resolveEmbedModel, setDefaultLlamaCpp } from "./llm.js";
 import { RemoteLLM } from "./llm-remote.js";
 import type { RemoteLLMConfig } from "./llm-remote.js";
 import { existsSync, readFileSync } from "fs";
@@ -89,6 +89,21 @@ function getConfigFilePath(indexName: string): string {
 }
 
 /**
+ * The label `qmd embed` records with vectors: top-level `models.embed`, then
+ * QMD_EMBED_MODEL, then the built-in default. Distinct from `remote.models.embed`,
+ * which is the name the server knows.
+ */
+function readEmbedModelName(indexName: string): string {
+  const configPath = getConfigFilePath(indexName);
+  try {
+    if (!existsSync(configPath)) return resolveEmbedModel();
+    return resolveEmbedModel(YAML.parse(readFileSync(configPath, "utf-8"))?.models);
+  } catch {
+    return resolveEmbedModel();
+  }
+}
+
+/**
  * Read and parse the remote config section from the YAML file.
  * Returns null if no remote config exists.
  */
@@ -119,6 +134,7 @@ function readRemoteConfig(indexName: string): RemoteYamlConfig | null {
  */
 function buildRemoteLLMConfig(
   yaml: RemoteYamlConfig,
+  embedModelName: string,
   overrideUrl?: string
 ): RemoteLLMConfig {
   // Resolve URLs: specific > override > fallback `url` field
@@ -140,6 +156,7 @@ function buildRemoteLLMConfig(
     embedUrl,
     apiKey: apiKey || undefined, // Convert empty string to undefined
     models: yaml.models,
+    embedModelName,
   };
 }
 
@@ -185,6 +202,7 @@ export function initLLMProvider(options: LLMProviderOptions = {}): void {
 
     const config = buildRemoteLLMConfig(
       yamlConfig || {},
+      readEmbedModelName(indexName),
       options.remoteUrl
     );
     const remoteLlm = new RemoteLLM(config);
@@ -197,7 +215,7 @@ export function initLLMProvider(options: LLMProviderOptions = {}): void {
   const yamlConfig = readRemoteConfig(indexName);
   if (yamlConfig) {
     try {
-      const config = buildRemoteLLMConfig(yamlConfig);
+      const config = buildRemoteLLMConfig(yamlConfig, readEmbedModelName(indexName));
       const remoteLlm = new RemoteLLM(config);
       setDefaultLlamaCpp(remoteLlm as any);
       activeBackend = "remote";
