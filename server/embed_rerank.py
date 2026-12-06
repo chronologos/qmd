@@ -18,6 +18,7 @@ Environment variables:
   RERANK_MODEL   - HuggingFace model for reranking (default: Qwen/Qwen3-Reranker-4B)
   DEVICE         - Device to use: cuda, cpu, mps (default: cuda)
   MAX_BATCH_SIZE - Maximum batch size for embeddings (default: 64)
+  RERANK_BATCH_SIZE - Documents scored at once when reranking (default: 8)
   USE_FLASH_ATTN - Enable flash attention 2 (default: true)
 """
 
@@ -43,6 +44,7 @@ EMBED_MODEL = os.environ.get("EMBED_MODEL", "Qwen/Qwen3-Embedding-4B")
 RERANK_MODEL = os.environ.get("RERANK_MODEL", "Qwen/Qwen3-Reranker-4B")
 DEVICE = os.environ.get("DEVICE", "cuda" if torch.cuda.is_available() else "cpu")
 MAX_BATCH_SIZE = int(os.environ.get("MAX_BATCH_SIZE", "64"))
+RERANK_BATCH_SIZE = int(os.environ.get("RERANK_BATCH_SIZE", "8"))
 # Check if flash_attn is actually available (CUDA version must match)
 _flash_attn_available = False
 if os.environ.get("USE_FLASH_ATTN", "true").lower() == "true":
@@ -312,30 +314,31 @@ def _qwen3_rerank_score(query: str, documents: list[str], instruction: str | Non
     model = Models.get_rerank_model()
     tokenizer = Models.get_rerank_tokenizer()
 
-    # Format all inputs
     inputs_text = [_format_qwen3_rerank_input(query, doc, instruction) for doc in documents]
 
-    # Tokenize
-    inputs = tokenizer(
-        inputs_text,
-        padding=True,
-        truncation=True,
-        return_tensors="pt",
-        max_length=8192,
-    ).to(model.device)
+    # Small batches of similar length: each batch is padded to its longest document,
+    # so one long document no longer pads all the others.
+    order = sorted(range(len(inputs_text)), key=lambda i: len(inputs_text[i]))
+    scores = [0.0] * len(inputs_text)
+    for start in range(0, len(order), RERANK_BATCH_SIZE):
+        batch = order[start:start + RERANK_BATCH_SIZE]
+        inputs = tokenizer(
+            [inputs_text[i] for i in batch],
+            padding=True,
+            truncation=True,
+            return_tensors="pt",
+            max_length=8192,
+        ).to(model.device)
 
-    # Get logits for the last token position
-    outputs = model(**inputs)
-    logits = outputs.logits[:, -1, :]
+        # Only the last position is scored. Without logits_to_keep the model computes
+        # the whole vocabulary at every position, which takes tens of GB.
+        logits = model(**inputs, logits_to_keep=1, use_cache=False).logits[:, -1, :]
 
-    # Extract yes/no probabilities
-    true_logits = logits[:, Models.token_true_id]
-    false_logits = logits[:, Models.token_false_id]
-
-    # Compute P(yes) / (P(yes) + P(no)) via log_softmax
-    stacked = torch.stack([false_logits, true_logits], dim=1)
-    log_probs = torch.nn.functional.log_softmax(stacked, dim=1)
-    scores = log_probs[:, 1].exp().tolist()
+        # P(yes) / (P(yes) + P(no))
+        stacked = torch.stack([logits[:, Models.token_false_id], logits[:, Models.token_true_id]], dim=1)
+        probs = torch.nn.functional.log_softmax(stacked, dim=1)[:, 1].exp().tolist()
+        for i, prob in zip(batch, probs):
+            scores[i] = prob
 
     return scores
 
